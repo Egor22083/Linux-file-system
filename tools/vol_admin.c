@@ -68,7 +68,7 @@ static int resolve_device(const char *arg, char *resolved, size_t sz)
     return -1;
 }
 
-static int cmd_init(int fd)
+static int cmd_init(int fd, int argc, char **argv)
 {
     struct cellfs_header hdr;
     struct cellfs_entry blank;
@@ -76,46 +76,86 @@ static int cmd_init(int fd)
     uint64_t capacity = probe_capacity(fd);
     uint32_t reg_off, dat_off, cells, i;
 
+    uint32_t chunks = CFG_CHUNKS;
+    uint32_t label_cap = CFG_LABEL_CAP;
+    uint32_t hdr_a = CFG_HDR_A;
+    uint32_t hdr_b = CFG_HDR_B;
+    long     want_cells = -1;
+
+    if (argc >= 4) chunks = (uint32_t)strtoul(argv[3], NULL, 0);
+    if (argc >= 5) label_cap = (uint32_t)strtoul(argv[4], NULL, 0);
+    if (argc >= 6) hdr_a = (uint32_t)strtoul(argv[5], NULL, 0);
+    if (argc >= 7) hdr_b = (uint32_t)strtoul(argv[6], NULL, 0);
+    if (argc >= 8) want_cells = strtol(argv[7], NULL, 0);
+
     if (capacity == 0) {
         fprintf(stderr, "ERR: device capacity unknown\n");
         return 1;
     }
+    if (chunks < 1 || chunks > CELLFS_CHUNK_LIMIT) {
+        fprintf(stderr, "ERR: chunks must be in 1..%d\n", CELLFS_CHUNK_LIMIT);
+        return 1;
+    }
+    if (label_cap < 1 || label_cap > CELLFS_LABEL_MAX) {
+        fprintf(stderr, "ERR: label_cap must be in 1..%d\n", CELLFS_LABEL_MAX);
+        return 1;
+    }
+    if (hdr_a == hdr_b) {
+        fprintf(stderr, "ERR: primary and mirror header sectors must differ\n");
+        return 1;
+    }
 
-    reg_off = CFG_HDR_B + 1;
+    reg_off = (hdr_a > hdr_b ? hdr_a : hdr_b) + 1;
+
+    if (capacity <= reg_off) {
+        fprintf(stderr, "ERR: device too small for chosen header layout\n");
+        return 1;
+    }
+
     {
         uint64_t available = capacity - reg_off;
-        uint64_t per_cell = 1 + CFG_CHUNKS;
+        uint64_t per_cell = 1 + chunks;
         uint64_t max_fit = available / per_cell;
         cells = (max_fit > CFG_CELL_LIMIT) ? CFG_CELL_LIMIT : (uint32_t)max_fit;
+        if (want_cells >= 0) {
+            if ((uint64_t)want_cells > max_fit) {
+                fprintf(stderr, "ERR: requested %ld cells, max fit %lu\n",
+                        want_cells, (unsigned long)max_fit);
+                return 1;
+            }
+            cells = (uint32_t)want_cells;
+        }
     }
     dat_off = reg_off + cells;
 
     printf("=== CellFS Initialize ===\n");
     printf("  Device sectors:  %lu\n", (unsigned long)capacity);
+    printf("  Header A / B:    %u / %u\n", hdr_a, hdr_b);
     printf("  Registry offset: %u\n", reg_off);
     printf("  Storage offset:  %u\n", dat_off);
     printf("  Cell slots:      %u\n", cells);
-    printf("  Chunks/cell:     %d\n", CFG_CHUNKS);
-    printf("  Bytes/cell:      %d\n", CFG_CHUNKS * CELLFS_SECTOR);
+    printf("  Chunks/cell:     %u\n", chunks);
+    printf("  Label capacity:  %u\n", label_cap);
+    printf("  Bytes/cell:      %u\n", chunks * CELLFS_SECTOR);
 
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic = CELLFS_MAGIC;
     hdr.revision = CELLFS_REVISION;
     hdr.sector_sz = CELLFS_SECTOR;
     hdr.cell_count = cells;
-    hdr.label_capacity = CFG_LABEL_CAP;
-    hdr.chunks_per_cell = CFG_CHUNKS;
+    hdr.label_capacity = label_cap;
+    hdr.chunks_per_cell = chunks;
     hdr.registry_start = reg_off;
     hdr.storage_start = dat_off;
     hdr.device_sectors = capacity;
-    hdr.hdr_loc_a = CFG_HDR_A;
-    hdr.hdr_loc_b = CFG_HDR_B;
+    hdr.hdr_loc_a = hdr_a;
+    hdr.hdr_loc_b = hdr_b;
 
-    if (sector_put(fd, CFG_HDR_A, &hdr) < 0) {
+    if (sector_put(fd, hdr_a, &hdr) < 0) {
         perror("ERR: write header A");
         return 1;
     }
-    if (sector_put(fd, CFG_HDR_B, &hdr) < 0) {
+    if (sector_put(fd, hdr_b, &hdr) < 0) {
         perror("ERR: write header B");
         return 1;
     }
@@ -129,7 +169,7 @@ static int cmd_init(int fd)
     }
 
     memset(zero_blk, 0, sizeof(zero_blk));
-    for (i = 0; i < cells * CFG_CHUNKS; i++) {
+    for (i = 0; i < cells * chunks; i++) {
         if (sector_put(fd, dat_off + i, zero_blk) < 0) {
             perror("ERR: storage clear");
             return 1;
@@ -165,7 +205,7 @@ static int cmd_check(int fd)
         printf("  [OK ] Header A revision valid\n");
     }
 
-    if (sector_get(fd, CFG_HDR_B, &hb) < 0) {
+    if (sector_get(fd, ha.hdr_loc_b ? ha.hdr_loc_b : CFG_HDR_B, &hb) < 0) {
         printf("  [ERR] Header B unreadable\n");
         return 1;
     }
@@ -291,12 +331,15 @@ static void usage(const char *prog)
         "CellFS Volume Admin\n\n"
         "Usage: %s <device|mountpoint> <command> [args]\n\n"
         "Commands:\n"
-        "  init         Format device with CellFS layout\n"
+        "  init [chunks] [label_cap] [hdr_a] [hdr_b] [cells]\n"
+        "               Format device with CellFS layout.\n"
+        "               Defaults: chunks=%d label_cap=%d hdr_a=%d hdr_b=%d\n"
+        "               (cells: auto if omitted)\n"
         "  erase        Clear all registry entries\n"
         "  check        Verify header integrity\n"
         "  info         Show volume parameters\n"
         "  layout <N>   Display cell N storage map\n",
-        prog);
+        prog, CFG_CHUNKS, CFG_LABEL_CAP, CFG_HDR_A, CFG_HDR_B);
 }
 
 int main(int argc, char **argv)
@@ -332,7 +375,7 @@ int main(int argc, char **argv)
     }
 
     if (strcmp(cmd, "init") == 0)
-        ret = cmd_init(fd);
+        ret = cmd_init(fd, argc, argv);
     else if (strcmp(cmd, "erase") == 0)
         ret = cmd_erase(fd);
     else if (strcmp(cmd, "check") == 0)

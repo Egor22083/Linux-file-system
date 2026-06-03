@@ -427,47 +427,84 @@ static const struct super_operations cellfs_sb_ops = {
     .evict_inode = evict_cell_inode,
 };
 
+static struct buffer_head *read_valid_header(struct super_block *sb, int where)
+{
+    struct buffer_head *bh;
+    struct cellfs_header *hdr;
+
+    bh = sb_bread(sb, where);
+    if (!bh) {
+        pr_warn("cellfs: failed reading header sector %d\n", where);
+        return NULL;
+    }
+    hdr = (struct cellfs_header *)bh->b_data;
+
+    if (le32_to_cpu(hdr->magic) != CELLFS_MAGIC) {
+        pr_warn("cellfs: bad magic 0x%08x at sector %d\n",
+                le32_to_cpu(hdr->magic), where);
+        brelse(bh);
+        return NULL;
+    }
+    if (le32_to_cpu(hdr->revision) != CELLFS_REVISION) {
+        pr_warn("cellfs: revision %u unsupported at sector %d\n",
+                le32_to_cpu(hdr->revision), where);
+        brelse(bh);
+        return NULL;
+    }
+    return bh;
+}
+
 static int cellfs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
     struct cell_volume_info *vi;
     struct buffer_head *bh;
     struct cellfs_header *hdr;
     struct inode *root_node;
+    u32 disk_chunks, disk_label;
 
     if (!sb_set_blocksize(sb, CELLFS_SECTOR)) {
         pr_err("cellfs: cannot set block size %d\n", CELLFS_SECTOR);
         return -EINVAL;
     }
 
-    bh = sb_bread(sb, hdr_sector);
+    bh = read_valid_header(sb, hdr_sector);
     if (!bh) {
-        pr_err("cellfs: failed reading sector %d\n", hdr_sector);
-        return -EIO;
+        pr_warn("cellfs: primary header@%d invalid, trying mirror@%d\n",
+                hdr_sector, mirror_sector);
+        bh = read_valid_header(sb, mirror_sector);
+    }
+    if (!bh) {
+        pr_err("cellfs: no valid superblock (primary@%d, mirror@%d)\n",
+               hdr_sector, mirror_sector);
+        return -EINVAL;
     }
     hdr = (struct cellfs_header *)bh->b_data;
 
-    if (le32_to_cpu(hdr->magic) != CELLFS_MAGIC) {
-        pr_err("cellfs: bad magic 0x%08x (expected 0x%08x)\n",
-               le32_to_cpu(hdr->magic), CELLFS_MAGIC);
+    disk_label  = le32_to_cpu(hdr->label_capacity);
+    disk_chunks = le32_to_cpu(hdr->chunks_per_cell);
+
+    if (disk_chunks < 1 || disk_chunks > CELLFS_CHUNK_LIMIT) {
+        pr_err("cellfs: invalid chunks_per_cell=%u on disk (limit %d)\n",
+               disk_chunks, CELLFS_CHUNK_LIMIT);
         brelse(bh);
         return -EINVAL;
     }
-    if (le32_to_cpu(hdr->revision) != CELLFS_REVISION) {
-        pr_err("cellfs: revision %u unsupported\n", le32_to_cpu(hdr->revision));
+    if (disk_label < 1 || disk_label > CELLFS_LABEL_MAX) {
+        pr_err("cellfs: invalid label_capacity=%u on disk (limit %d)\n",
+               disk_label, CELLFS_LABEL_MAX);
         brelse(bh);
         return -EINVAL;
     }
-    if (le32_to_cpu(hdr->label_capacity) != (u32)label_cap) {
-        pr_err("cellfs: label_capacity mismatch (disk=%u param=%d)\n",
-               le32_to_cpu(hdr->label_capacity), label_cap);
-        brelse(bh);
-        return -EINVAL;
+
+    if (disk_chunks != (u32)chunks_each) {
+        pr_info("cellfs: adopting chunks_per_cell=%u from disk (param was %d)\n",
+                disk_chunks, chunks_each);
+        chunks_each = (int)disk_chunks;
     }
-    if (le32_to_cpu(hdr->chunks_per_cell) != (u32)chunks_each) {
-        pr_err("cellfs: chunks_per_cell mismatch (disk=%u param=%d)\n",
-               le32_to_cpu(hdr->chunks_per_cell), chunks_each);
-        brelse(bh);
-        return -EINVAL;
+    if (disk_label != (u32)label_cap) {
+        pr_info("cellfs: adopting label_capacity=%u from disk (param was %d)\n",
+                disk_label, label_cap);
+        label_cap = (int)disk_label;
     }
 
     vi = kzalloc(sizeof(*vi), GFP_KERNEL);
@@ -490,6 +527,7 @@ static int cellfs_fill_super(struct super_block *sb, struct fs_context *fc)
     root_node = new_inode(sb);
     if (!root_node) {
         kfree(vi);
+        sb->s_fs_info = NULL;
         return -ENOMEM;
     }
     root_node->i_ino = 1;
@@ -502,11 +540,12 @@ static int cellfs_fill_super(struct super_block *sb, struct fs_context *fc)
     sb->s_root = d_make_root(root_node);
     if (!sb->s_root) {
         kfree(vi);
+        sb->s_fs_info = NULL;
         return -ENOMEM;
     }
 
-    pr_info("cellfs: mounted — %u cells, registry@%u, storage@%u\n",
-            vi->total_cells, vi->reg_base, vi->dat_base);
+    pr_info("cellfs: mounted — %u cells, registry@%u, storage@%u, chunks=%d\n",
+            vi->total_cells, vi->reg_base, vi->dat_base, chunks_each);
     return 0;
 }
 
